@@ -1,247 +1,460 @@
 #include <mod/amlmod.h>
+
+#include <GLES2/gl2.h>
 #include <android/log.h>
+#include <dlfcn.h>
+
+#include <atomic>
+#include <condition_variable>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
-#include <cctype>
-#include <cstdint>
+#include <deque>
+#include <fstream>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
 
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "GTASA_MaliG52", __VA_ARGS__)
-#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "GTASA_MaliG52", __VA_ARGS__)
+#include <sys/stat.h>
+#include <sys/types.h>
 
-MYMOD(net.bolsitamongus.gtasamali52, GTASA_MaliG52Shaders, 0.2.0, BolsitaMongus)
+#define LOG_TAG "GTASA_ShaderCapture"
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+
+MYMOD(net.bolsitamongus.gtasamali52, GTASA_MaliG52Shaders, 0.3.0, BolsitaMongus)
 NEEDGAME(com.rockstargames.gtasa)
 
 namespace {
-constexpr size_t kMaxShaderBytes = 64 * 1024;
-constexpr size_t kPathBytes = 1024;
-constexpr size_t kShaderCount = 5;
 
-struct ShaderSlot {
-    const char* symbol;
-    const char* relativePath;
-    char* storage;
-    const char* original;
-    uintptr_t symbolAddress;
+using GlShaderSourceFn = void (*)(GLuint, GLsizei, const GLchar* const*, const GLint*);
+
+constexpr size_t kMaxShaderSourceBytes = 1024 * 1024;
+constexpr size_t kMaxShaderStrings = 256;
+constexpr size_t kMaxQueuedDumps = 128;
+
+struct DumpItem {
+    unsigned long long sequence;
+    GLuint shader;
+    GLsizei sourceCount;
+    std::string source;
 };
 
-char g_shaderStorage[kShaderCount][kMaxShaderBytes];
-bool g_applied = false;
-ShaderSlot g_slots[kShaderCount] = {
-    {"blurPShader", "fragment/blur.glsl", g_shaderStorage[0], nullptr, 0},
-    {"gradingPShader", "fragment/grading.glsl", g_shaderStorage[1], nullptr, 0},
-    {"shadowResolvePShader", "fragment/shadowResolve.glsl", g_shaderStorage[2], nullptr, 0},
-    {"contrastVShader", "vertex/contrast.glsl", g_shaderStorage[3], nullptr, 0},
-    {"contrastPShader", "fragment/contrast.glsl", g_shaderStorage[4], nullptr, 0},
-};
+GlShaderSourceFn g_originalGlShaderSource = nullptr;
 
-void Notify(const char* message) {
-    LOGI("%s", message);
-    if (aml) aml->ShowToast(false, "%s", message);
+std::atomic<unsigned long long> g_nextDumpId{1};
+std::atomic<bool> g_workerRunning{false};
+std::atomic<bool> g_hookInstalled{false};
+
+std::mutex g_queueMutex;
+std::condition_variable g_queueCondition;
+std::deque<DumpItem> g_dumpQueue;
+std::thread g_dumpThread;
+
+std::string g_dumpDirectory;
+std::string g_logPath;
+std::string g_profile = "MEDIUM";
+
+bool IsValidProfile(const std::string& value) {
+    return value == "LOW" || value == "MEDIUM" ||
+           value == "HIGH" || value == "ULTRA";
 }
 
-bool IsProfileName(const char* value) {
-    return std::strcmp(value, "LOW") == 0 ||
-           std::strcmp(value, "MEDIUM") == 0 ||
-           std::strcmp(value, "HIGH") == 0 ||
-           std::strcmp(value, "ULTRA") == 0;
+std::string TrimAndUpper(std::string value) {
+    size_t first = 0;
+    while (first < value.size() &&
+           std::isspace(static_cast<unsigned char>(value[first]))) {
+        ++first;
+    }
+
+    size_t last = value.size();
+    while (last > first &&
+           std::isspace(static_cast<unsigned char>(value[last - 1]))) {
+        --last;
+    }
+
+    value = value.substr(first, last - first);
+    for (char& ch : value) {
+        ch = static_cast<char>(
+            std::toupper(static_cast<unsigned char>(ch)));
+    }
+    return value;
 }
 
-void ReadProfile(const char* root, char* output, size_t outputSize) {
-    std::snprintf(output, outputSize, "%s", "MEDIUM");
-    char path[kPathBytes];
-    std::snprintf(path, sizeof(path), "%s/shaders/profile.txt", root);
-    FILE* file = std::fopen(path, "rb");
+bool MakeDirectories(const std::string& path) {
+    if (path.empty()) return false;
+
+    std::string current;
+    current.reserve(path.size());
+
+    for (size_t i = 0; i < path.size(); ++i) {
+        const char ch = path[i];
+        current.push_back(ch);
+
+        if (ch == '/' && current.size() == 1) continue;
+        if (ch != '/' && i + 1 != path.size()) continue;
+
+        while (current.size() > 1 && current.back() == '/') {
+            current.pop_back();
+        }
+
+        if (mkdir(current.c_str(), 0775) != 0) {
+            struct stat info {};
+            if (stat(current.c_str(), &info) != 0 || !S_ISDIR(info.st_mode)) {
+                return false;
+            }
+        }
+    }
+
+    struct stat info {};
+    return stat(path.c_str(), &info) == 0 && S_ISDIR(info.st_mode);
+}
+
+void AppendLog(const std::string& message) {
+    if (g_logPath.empty()) return;
+
+    FILE* file = std::fopen(g_logPath.c_str(), "ab");
     if (!file) {
-        LOGI("profile.txt not found at %s; using MEDIUM", path);
+        LOGE("Cannot open shader log: %s", g_logPath.c_str());
         return;
     }
-    char candidate[32] = {};
-    if (std::fgets(candidate, sizeof(candidate), file)) {
-        size_t length = std::strlen(candidate);
-        while (length > 0 && std::isspace(static_cast<unsigned char>(candidate[length - 1]))) {
-            candidate[--length] = '\0';
-        }
-        for (size_t i = 0; candidate[i]; ++i) {
-            candidate[i] = static_cast<char>(std::toupper(static_cast<unsigned char>(candidate[i])));
-        }
-        if (IsProfileName(candidate)) {
-            std::snprintf(output, outputSize, "%s", candidate);
-        } else {
-            LOGE("Unknown profile '%s'; using MEDIUM", candidate);
-        }
-    }
+
+    std::fprintf(file, "%s\n", message.c_str());
     std::fclose(file);
 }
 
-bool ReadWholeFile(const char* path, char* output, size_t capacity, size_t* bytesRead) {
-    FILE* file = std::fopen(path, "rb");
-    if (!file) {
-        LOGE("fopen failed for %s", path);
-        return false;
-    }
-    if (std::fseek(file, 0, SEEK_END) != 0) {
-        std::fclose(file);
-        return false;
-    }
-    long size = std::ftell(file);
-    if (size <= 0 || static_cast<unsigned long>(size) >= capacity) {
-        LOGE("Invalid shader size %ld for %s", size, path);
-        std::fclose(file);
-        return false;
-    }
-    if (std::fseek(file, 0, SEEK_SET) != 0) {
-        std::fclose(file);
-        return false;
-    }
-    size_t readBytes = std::fread(output, 1, static_cast<size_t>(size), file);
-    bool ok = readBytes == static_cast<size_t>(size) && std::ferror(file) == 0;
-    std::fclose(file);
-    if (!ok) return false;
-    output[readBytes] = '\0';
-    if (bytesRead) *bytesRead = readBytes;
-    return true;
-}
+bool ReadProfileFile(const std::string& path, std::string* output,
+                     bool iniFormat) {
+    std::ifstream input(path.c_str(), std::ios::in);
+    if (!input.is_open()) return false;
 
-bool ResolveShaderPath(const char* root, const char* profile, const char* relative,
-                       char* output, size_t outputSize) {
-    int written = std::snprintf(output, outputSize,
-        "%s/shaders/profiles/%s/%s", root, profile, relative);
-    if (written > 0 && static_cast<size_t>(written) < outputSize) {
-        FILE* test = std::fopen(output, "rb");
-        if (test) {
-            std::fclose(test);
+    std::string line;
+    while (std::getline(input, line)) {
+        std::string value = TrimAndUpper(line);
+        if (value.empty() || value[0] == '#' || value[0] == ';' ||
+            value[0] == '[') {
+            continue;
+        }
+
+        if (iniFormat) {
+            const size_t equal = value.find('=');
+            if (equal == std::string::npos) continue;
+
+            const std::string key = TrimAndUpper(value.substr(0, equal));
+            if (key != "PROFILE") continue;
+
+            value = TrimAndUpper(value.substr(equal + 1));
+        }
+
+        if (IsValidProfile(value)) {
+            *output = value;
             return true;
         }
     }
-    written = std::snprintf(output, outputSize, "%s/shaders/%s", root, relative);
-    if (written <= 0 || static_cast<size_t>(written) >= outputSize) return false;
-    FILE* test = std::fopen(output, "rb");
-    if (!test) return false;
-    std::fclose(test);
-    return true;
+
+    return false;
 }
 
-bool LoadAllShaders(const char* root, const char* profile) {
-    for (size_t i = 0; i < kShaderCount; ++i) {
-        char path[kPathBytes];
-        if (!ResolveShaderPath(root, profile, g_slots[i].relativePath, path, sizeof(path))) {
-            LOGE("Shader file missing: root=%s profile=%s relative=%s",
-                 root, profile, g_slots[i].relativePath);
-            return false;
-        }
-        size_t bytes = 0;
-        if (!ReadWholeFile(path, g_slots[i].storage, kMaxShaderBytes, &bytes)) {
-            LOGE("Cannot read shader: %s", path);
-            return false;
-        }
-        LOGI("Loaded shader %s from %s (%u bytes)",
-             g_slots[i].relativePath, path, static_cast<unsigned>(bytes));
+void LoadSelectedProfile(const char* androidFilesPath) {
+    g_profile = "MEDIUM";
+
+    const std::string root(androidFilesPath ? androidFilesPath : "");
+    if (root.empty()) {
+        LOGE("AML Android data path is unavailable; profile defaults to MEDIUM");
+        return;
     }
-    return true;
+
+    const std::string profileTxt = root + "/profile.txt";
+    const std::string settingsIni = root + "/settings.ini";
+
+    if (ReadProfileFile(profileTxt, &g_profile, false) ||
+        ReadProfileFile(settingsIni, &g_profile, true)) {
+        LOGI("Selected graphics profile: %s", g_profile.c_str());
+    } else {
+        LOGI("No valid profile found; using MEDIUM");
+    }
 }
 
-bool ResolveAllSymbols(uintptr_t gameBase) {
-    for (size_t i = 0; i < kShaderCount; ++i) {
-        // GetSym accepts the mapped library base address. Do not pass a dlopen handle here.
-        g_slots[i].symbolAddress = aml->GetSym(gameBase, g_slots[i].symbol);
-        if (!g_slots[i].symbolAddress) {
-            LOGE("Missing exported game symbol: %s", g_slots[i].symbol);
-            return false;
-        }
-        LOGI("Resolved %s at 0x%08x", g_slots[i].symbol,
-             static_cast<unsigned>(g_slots[i].symbolAddress));
-    }
-    return true;
-}
-
-bool ApplyAllShaders() {
-    // Snapshot every original pointer before changing any of them.
-    for (size_t i = 0; i < kShaderCount; ++i) {
-        const char** slot = reinterpret_cast<const char**>(g_slots[i].symbolAddress);
-        g_slots[i].original = *slot;
-        if (!g_slots[i].original) {
-            LOGE("Original shader pointer is null: %s", g_slots[i].symbol);
-            return false;
-        }
+bool ReconstructShaderSource(GLsizei count,
+                             const GLchar* const* strings,
+                             const GLint* lengths,
+                             std::string* output) {
+    if (!output || count < 0 ||
+        static_cast<size_t>(count) > kMaxShaderStrings) {
+        return false;
     }
 
-    // Make the symbol storage pages writable using AML's memory helper.
-    for (size_t i = 0; i < kShaderCount; ++i) {
-        aml->Unprot(g_slots[i].symbolAddress, sizeof(uintptr_t));
-    }
-    for (size_t i = 0; i < kShaderCount; ++i) {
-        const char** slot = reinterpret_cast<const char**>(g_slots[i].symbolAddress);
-        *slot = g_slots[i].storage;
-        if (*slot != g_slots[i].storage) {
-            LOGE("Pointer write verification failed: %s", g_slots[i].symbol);
-            for (size_t j = 0; j < i; ++j) {
-                const char** previous = reinterpret_cast<const char**>(g_slots[j].symbolAddress);
-                *previous = g_slots[j].original;
+    output->clear();
+
+    if (count == 0) return true;
+    if (!strings) return false;
+
+    for (GLsizei i = 0; i < count; ++i) {
+        const GLchar* part = strings[i];
+        if (!part) continue;
+
+        size_t partLength = 0;
+        if (lengths != nullptr) {
+            if (lengths[i] >= 0) {
+                partLength = static_cast<size_t>(lengths[i]);
+            } else {
+                partLength = std::strlen(part);
             }
+        } else {
+            partLength = std::strlen(part);
+        }
+
+        if (partLength > kMaxShaderSourceBytes ||
+            output->size() > kMaxShaderSourceBytes - partLength) {
             return false;
         }
+
+        output->append(part, partLength);
     }
-    g_applied = true;
+
     return true;
 }
 
-void RestoreOriginalShaders() {
-    if (!g_applied) return;
-    for (size_t i = 0; i < kShaderCount; ++i) {
-        if (g_slots[i].symbolAddress && g_slots[i].original) {
-            aml->Unprot(g_slots[i].symbolAddress, sizeof(uintptr_t));
-            const char** slot = reinterpret_cast<const char**>(g_slots[i].symbolAddress);
-            *slot = g_slots[i].original;
+void QueueShaderDump(GLuint shader, GLsizei count,
+                     const GLchar* const* strings, const GLint* lengths) {
+    DumpItem item {};
+    item.sequence = g_nextDumpId.fetch_add(1, std::memory_order_relaxed);
+    item.shader = shader;
+    item.sourceCount = count;
+
+    if (!ReconstructShaderSource(count, strings, lengths, &item.source)) {
+        LOGE("Shader %u: source reconstruction failed or exceeded size limit",
+             static_cast<unsigned>(shader));
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_queueMutex);
+        if (g_dumpQueue.size() >= kMaxQueuedDumps) {
+            LOGE("Shader dump queue full; dropping shader %u",
+                 static_cast<unsigned>(shader));
+            return;
+        }
+        g_dumpQueue.emplace_back(std::move(item));
+    }
+
+    g_queueCondition.notify_one();
+}
+
+void DumpWorker() {
+    while (g_workerRunning.load(std::memory_order_acquire)) {
+        DumpItem item;
+
+        {
+            std::unique_lock<std::mutex> lock(g_queueMutex);
+            g_queueCondition.wait(lock, [] {
+                return !g_dumpQueue.empty() ||
+                       !g_workerRunning.load(std::memory_order_acquire);
+            });
+
+            if (g_dumpQueue.empty()) {
+                continue;
+            }
+
+            item = std::move(g_dumpQueue.front());
+            g_dumpQueue.pop_front();
+        }
+
+        char filename[64];
+        std::snprintf(filename, sizeof(filename), "shader_%06llu.glsl",
+                      item.sequence);
+
+        const std::string fullPath = g_dumpDirectory + "/" + filename;
+        FILE* output = std::fopen(fullPath.c_str(), "wb");
+
+        if (!output) {
+            char message[256];
+            std::snprintf(message, sizeof(message),
+                          "ERROR open_failed file=%s shader=%u",
+                          fullPath.c_str(),
+                          static_cast<unsigned>(item.shader));
+            AppendLog(message);
+            continue;
+        }
+
+        const size_t written = std::fwrite(
+            item.source.data(), 1, item.source.size(), output);
+        const bool writeOk = written == item.source.size() &&
+                             std::fflush(output) == 0;
+        std::fclose(output);
+
+        char logLine[320];
+        std::snprintf(
+            logLine, sizeof(logLine),
+            "%s id=%llu shader=%u parts=%d bytes=%u file=%s",
+            writeOk ? "DUMP_OK" : "DUMP_PARTIAL",
+            item.sequence,
+            static_cast<unsigned>(item.shader),
+            static_cast<int>(item.sourceCount),
+            static_cast<unsigned>(written),
+            filename);
+
+        AppendLog(logLine);
+        if (!writeOk) {
+            LOGE("Incomplete shader dump: %s", fullPath.c_str());
         }
     }
-    g_applied = false;
+
+    // Drain already queued items before the worker exits.
+    for (;;) {
+        DumpItem item;
+        {
+            std::lock_guard<std::mutex> lock(g_queueMutex);
+            if (g_dumpQueue.empty()) break;
+            item = std::move(g_dumpQueue.front());
+            g_dumpQueue.pop_front();
+        }
+
+        char filename[64];
+        std::snprintf(filename, sizeof(filename), "shader_%06llu.glsl",
+                      item.sequence);
+        const std::string fullPath = g_dumpDirectory + "/" + filename;
+
+        FILE* output = std::fopen(fullPath.c_str(), "wb");
+        if (output) {
+            std::fwrite(item.source.data(), 1, item.source.size(), output);
+            std::fclose(output);
+        }
+    }
 }
+
+void GlShaderSourceHook(GLuint shader, GLsizei count,
+                        const GLchar* const* strings, const GLint* lengths) {
+    // Capture a copy before forwarding. Never modify the game's input buffers.
+    QueueShaderDump(shader, count, strings, lengths);
+
+    if (g_originalGlShaderSource) {
+        g_originalGlShaderSource(shader, count, strings, lengths);
+    }
+}
+
+bool StartDumpWorker() {
+    if (g_workerRunning.exchange(true, std::memory_order_acq_rel)) {
+        return true;
+    }
+
+    try {
+        g_dumpThread = std::thread(DumpWorker);
+    } catch (...) {
+        g_workerRunning.store(false, std::memory_order_release);
+        LOGE("Could not start shader dump worker thread");
+        return false;
+    }
+
+    return true;
+}
+
+void StopDumpWorker() {
+    if (!g_workerRunning.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    g_queueCondition.notify_all();
+    if (g_dumpThread.joinable()) {
+        g_dumpThread.join();
+    }
+}
+
+bool InstallShaderSourceHook() {
+    if (!aml) {
+        LOGE("AML interface unavailable");
+        return false;
+    }
+
+    void* gameHandle = aml->GetLibHandle("libGTASA.so");
+    if (!gameHandle) {
+        LOGE("Could not obtain libGTASA.so handle");
+        return false;
+    }
+
+    // Resolve the GLES entry point used by the game's PLT relocation.
+    void* glAddress = dlsym(RTLD_DEFAULT, "glShaderSource");
+    if (!glAddress) {
+        void* glesHandle = dlopen("libGLESv2.so", RTLD_NOW);
+        if (glesHandle) {
+            glAddress = dlsym(glesHandle, "glShaderSource");
+        }
+    }
+
+    if (!glAddress) {
+        LOGE("Could not resolve glShaderSource from GLESv2");
+        return false;
+    }
+
+    const bool hooked = aml->HookPLT(
+        gameHandle,
+        glAddress,
+        reinterpret_cast<void**>(&g_originalGlShaderSource));
+
+    if (!hooked || !g_originalGlShaderSource) {
+        LOGE("HookPLT failed: libGTASA.so may not contain a glShaderSource PLT relocation");
+        g_originalGlShaderSource = nullptr;
+        return false;
+    }
+
+    g_hookInstalled.store(true, std::memory_order_release);
+    LOGI("glShaderSource PLT hook installed successfully");
+    return true;
+}
+
 } // namespace
 
 ON_MOD_LOAD() {
-    Notify("GTASA Mali-G52: module loaded; checking shaders");
     if (!aml) {
         LOGE("AML interface is unavailable");
         return;
     }
 
-    const char* root = aml->GetAndroidDataPath();
-    if (!root || !*root) {
-        Notify("GTASA Mali-G52: AML data path unavailable");
-        return;
-    }
-    LOGI("Shader data root: %s", root);
-
-    const uintptr_t gameBase = aml->GetLib("libGTASA.so");
-    if (!gameBase) {
-        Notify("GTASA Mali-G52: libGTASA.so not found");
-        return;
-    }
-    LOGI("libGTASA.so base: 0x%08x", static_cast<unsigned>(gameBase));
-
-    char profile[16];
-    ReadProfile(root, profile, sizeof(profile));
-    LOGI("Selected profile: %s", profile);
-
-    if (!LoadAllShaders(root, profile)) {
-        Notify("GTASA Mali-G52: shader files missing; no changes applied");
-        return;
-    }
-    if (!ResolveAllSymbols(gameBase)) {
-        Notify("GTASA Mali-G52: shader symbols not found");
-        return;
-    }
-    if (!ApplyAllShaders()) {
-        Notify("GTASA Mali-G52: shader pointer replacement failed");
+    const char* filesPath = aml->GetAndroidDataPath();
+    if (!filesPath || !*filesPath) {
+        LOGE("GetAndroidDataPath returned an empty path");
         return;
     }
 
-    char success[96];
-    std::snprintf(success, sizeof(success), "GTASA Mali-G52: 5 shader pointers replaced (%s)", profile);
-    Notify(success);
+    LoadSelectedProfile(filesPath);
+
+    g_dumpDirectory = std::string(filesPath) + "/shader_dump";
+    g_logPath = g_dumpDirectory + "/shader_log.txt";
+
+    if (!MakeDirectories(g_dumpDirectory)) {
+        LOGE("Could not create shader dump directory: %s",
+             g_dumpDirectory.c_str());
+        return;
+    }
+
+    char startupLine[256];
+    std::snprintf(startupLine, sizeof(startupLine),
+                  "START profile=%s directory=%s",
+                  g_profile.c_str(), g_dumpDirectory.c_str());
+    AppendLog(startupLine);
+
+    if (!StartDumpWorker()) {
+        AppendLog("ERROR dump_worker_start_failed");
+        return;
+    }
+
+    if (!InstallShaderSourceHook()) {
+        AppendLog("ERROR glShaderSource_hook_install_failed");
+        StopDumpWorker();
+        return;
+    }
+
+    char success[128];
+    std::snprintf(success, sizeof(success),
+                  "Shader capture active; profile=%s", g_profile.c_str());
+    LOGI("%s", success);
+    aml->ShowToast(false, "%s", success);
 }
 
 ON_MOD_UNLOAD() {
-    RestoreOriginalShaders();
-    LOGI("Restored original shader pointers");
+    // AML's HookPLT API does not return a hook token here; do not attempt an
+    // unsafe manual GOT restoration. Stop capture only after queued dumps drain.
+    StopDumpWorker();
+    LOGI("Shader capture worker stopped");
 }
