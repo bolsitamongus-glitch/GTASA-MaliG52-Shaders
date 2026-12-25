@@ -2,17 +2,21 @@ LOCAL_PATH := $(call my-dir)
 
 include $(CLEAR_VARS)
 
-LOCAL_MODULE := GTASAMaliG52Shaders
+ifeq ($(TARGET_ARCH_ABI), armeabi-v7a)
+    LOCAL_MODULE := GTASAMaliG52Shaders
+else
+    LOCAL_MODULE := GTASAMaliG52Shaders64
+endif
+
 LOCAL_CPP_EXTENSION := .cpp .cc
-LOCAL_SRC_FILES := ../src/main.cpp
+LOCAL_SRC_FILES := \
+    ../src/main.cpp \
+    ../third_party/AML/mod/logger.cpp \
+    ../third_party/AML/mod/config.cpp
 
-# Public AML SDK headers: mod/amlmod.h and include/mod/iaml.h
-LOCAL_C_INCLUDES := \
-    $(LOCAL_PATH)/../third_party/AML \
-    $(LOCAL_PATH)/../third_party/AML/include
-
-LOCAL_CPPFLAGS += -std=c++17 -O2 -fexceptions -frtti -mfloat-abi=softfp
-LOCAL_CFLAGS += -O2 -DNDEBUG -mfloat-abi=softfp
-LOCAL_LDLIBS += -llog -landroid -ldl
+LOCAL_CFLAGS += -O2 -mfloat-abi=softfp -DNDEBUG -std=c++17
+LOCAL_CPPFLAGS += -fexceptions -frtti
+LOCAL_C_INCLUDES += $(LOCAL_PATH)/../third_party/AML
+LOCAL_LDLIBS += -llog -ldl
 
 include $(BUILD_SHARED_LIBRARY)
