@@ -10,6 +10,8 @@
 #include <cctype>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdarg>
+#include <cerrno>
 #include <cstring>
 #include <deque>
 #include <fstream>
@@ -239,16 +241,12 @@ void QueueShaderDump(GLuint shader, GLsizei count,
     item.parts = count;
 
     if (!ReconstructShaderSource(count, strings, lengths, &item.source)) {
-        AppendLog("CAPTURE_REJECTED shader=%u count=%d reason=invalid_or_oversized",
-                  static_cast<unsigned>(shader), static_cast<int>(count));
         return;
     }
 
     {
         std::lock_guard<std::mutex> lock(g_queueMutex);
         if (g_dumpQueue.size() >= kMaxQueuedDumps) {
-            AppendLog("QUEUE_FULL shader=%u id=%llu",
-                      static_cast<unsigned>(shader), item.id);
             return;
         }
         g_dumpQueue.emplace_back(std::move(item));
