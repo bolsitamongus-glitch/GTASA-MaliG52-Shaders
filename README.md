@@ -1,27 +1,32 @@
-# GTASA Mali G52 Shaders
+# GTASA Mali-G52 Shaders
 
-Proyecto independiente de mejora gráfica para **GTA San Andreas Android 2.00 (ARM32)**, orientado inicialmente a **Mali-G52 MC2 / OpenGL ES 2.0 / GLSL ES 1.00**.
+Mod de postprocesado para **GTA San Andreas Android ARM32**, con objetivo inicial Mali-G52 MC2 y OpenGL ES 2.0 / GLSL ES 1.00.
 
-## Objetivos
-- Perfiles LOW, MEDIUM, HIGH y ULTRA.
-- Ajustes de color, contraste, blur y composición de sombras mediante shaders compatibles con GLSL ES 1.00.
-- Mantener los nombres de uniforms y las interfaces que espera SAShaderL.
-- No reemplazar modelos, vehículos, personajes ni archivos de contenido del juego.
+## Implementación actual
 
-## Estructura
-- `GTASA/files/shaders/`: shaders activos con la estructura que carga SAShaderL.
-- `profiles/`: documentación y parámetros propuestos para cada nivel.
-- `docs/`: compatibilidad, instalación y estado de integración.
+- Módulo AML independiente en `src/main.cpp`.
+- Reemplaza cinco punteros de fuentes GLSL exportados por el binario: `blurPShader`, `gradingPShader`, `shadowResolvePShader`, `contrastVShader` y `contrastPShader`.
+- Perfiles seleccionables: LOW, MEDIUM, HIGH y ULTRA. La carga de perfil modifica el coste del blur (5, 5, 9 y 13 muestras).
+- Verifica que estén presentes los cinco archivos y los cinco símbolos antes de cambiar ningún puntero.
+- Restaura los punteros originales en `OnModUnload` si AML notifica la descarga.
+- No modifica ni reemplaza bibliotecas originales del juego.
 
-## Estado real
-Este repositorio contiene el primer esqueleto de trabajo y los shaders GLSL iniciales. **Todavía no incluye un `.so` compilado**, ni se ha probado dentro del juego. La integración de hooks debe validarse contra el `libGTASA.so` exacto de GTA SA 2.00 y el loader SAShaderL. No instales estos archivos como si fueran un mod terminado.
+## Arquitectura
 
-## Base técnica
-El formato de shader sigue la interfaz pública de SAShaderL: `Diffuse`, `Out_Tex0`, `Out_Z`, `RedGrade`, `GreenGrade`, `BlueGrade`, `ContrastMult` y `ContrastAdd`. El loader original es un proyecto externo; este repositorio no lo suplanta ni modifica.
+Esta implementación **no depende de SAShaderL ni de los headers privados `GTASA_STRUCTS*.h`**. Utiliza el SDK público de AML y los cinco símbolos que se verificaron en el `libGTASA.so` adjunto. No instala hooks de código ni utiliza offsets hardcodeados.
 
-## Próximos hitos
-1. Validar cada shader con un compilador GLSL ES 1.00.
-2. Implementar selector de perfiles real en el loader/configuración.
-3. Verificar offsets y hooks con el binario objetivo.
-4. Compilar ARM32 con NDK y probar en dispositivo.
-5. Publicar un paquete instalable solo después de superar esas pruebas.
+No cargues este módulo junto con SAShaderL u otro mod que reemplace los mismos cinco punteros: ambos competirían por las mismas variables globales.
+
+## Perfiles
+
+Edita `files/shaders/profile.txt` con uno de estos valores: `LOW`, `MEDIUM`, `HIGH` o `ULTRA`. El valor inicial es `MEDIUM`. Los shaders de blur específicos están en `files/shaders/profiles/<PERFIL>/fragment/`; los demás shaders son compartidos.
+
+## Compilación
+
+El workflow `.github/workflows/build-android.yml` instala Android NDK r25c, obtiene los headers públicos de AML y compila `armeabi-v7a`. Cuando termine correctamente, publicará el artefacto `GTASA_MaliG52_ARM32.zip`.
+
+## Estado y límites
+
+El código C++ pasó una comprobación sintáctica local con headers stub, pero **eso no equivale a una compilación NDK**. No hay todavía un `.so` compilado ni prueba dentro del juego. Los shaders aún necesitan validación con un compilador GLSL ES 1.00 y prueba en dispositivo. La existencia de los símbolos en el binario está comprobada; la carga real y el resultado visual todavía no.
+
+Consulta `docs/BINARY_AUDIT_2026-12-24.md` para tamaños, hashes, dependencias y símbolos verificados.
