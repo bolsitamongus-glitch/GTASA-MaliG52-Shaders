@@ -1,13 +1,14 @@
 #include <mod/amlmod.h>
+#include <mod/logger.h>
+#include <mod/config.h>
 
 #include <GLES2/gl2.h>
-#include <android/log.h>
-#include <dlfcn.h>
-#include <dirent.h>
+#include <elf.h>
+#include <link.h>
 
 #include <atomic>
-#include <condition_variable>
 #include <cctype>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -16,44 +17,46 @@
 #include <string>
 #include <thread>
 #include <utility>
-#include <vector>
 
+#include <dirent.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 
-#define LOG_TAG "GTASA_ShaderCapture"
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
-#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
-
-MYMOD(net.bolsitamongus.gtasamali52, GTASA_MaliG52Shaders, 0.3.0, BolsitaMongus)
+MYMODCFG(net.bolsitamongus.gtasamali52, GTASA_MaliG52_Shaders, 0.4.0, BolsitaMongus)
 NEEDGAME(com.rockstargames.gtasa)
 
 namespace {
 
-using GlShaderSourceFn = void (*)(GLuint, GLsizei, const GLchar* const*, const GLint*);
+using GlShaderSourceFn =
+    void (*)(GLuint, GLsizei, const GLchar* const*, const GLint*);
 
-constexpr size_t kMaxShaderSourceBytes = 1024 * 1024;
-constexpr size_t kMaxShaderStrings = 256;
+constexpr size_t kMaxShaderBytes = 1024 * 1024;
+constexpr size_t kMaxShaderParts = 256;
 constexpr size_t kMaxQueuedDumps = 128;
 
 struct DumpItem {
-    unsigned long long sequence;
+    unsigned long long id;
     GLuint shader;
-    GLsizei sourceCount;
+    GLsizei parts;
     std::string source;
 };
 
+struct ModuleSearch {
+    uintptr_t expectedBase;
+    uintptr_t foundBase;
+    const Elf32_Phdr* phdrs;
+    Elf32_Half phnum;
+};
+
 GlShaderSourceFn g_originalGlShaderSource = nullptr;
-
 std::atomic<unsigned long long> g_nextDumpId{1};
-std::atomic<bool> g_workerRunning{false};
-std::atomic<bool> g_hookInstalled{false};
-
 std::mutex g_queueMutex;
 std::condition_variable g_queueCondition;
 std::deque<DumpItem> g_dumpQueue;
 std::thread g_dumpThread;
+std::atomic<bool> g_workerRunning{false};
 
+std::string g_filesPath;
 std::string g_dumpDirectory;
 std::string g_logPath;
 std::string g_profile = "MEDIUM";
@@ -63,7 +66,7 @@ bool IsValidProfile(const std::string& value) {
            value == "HIGH" || value == "ULTRA";
 }
 
-std::string TrimAndUpper(std::string value) {
+std::string TrimUpper(std::string value) {
     size_t first = 0;
     while (first < value.size() &&
            std::isspace(static_cast<unsigned char>(value[first]))) {
@@ -91,49 +94,52 @@ bool MakeDirectories(const std::string& path) {
     current.reserve(path.size());
 
     for (size_t i = 0; i < path.size(); ++i) {
-        const char ch = path[i];
-        current.push_back(ch);
+        current.push_back(path[i]);
 
-        if (ch == '/' && current.size() == 1) continue;
-        if (ch != '/' && i + 1 != path.size()) continue;
+        if (path[i] == '/' && current.size() == 1) continue;
+        if (path[i] != '/' && i + 1 != path.size()) continue;
 
         while (current.size() > 1 && current.back() == '/') {
             current.pop_back();
         }
 
         if (mkdir(current.c_str(), 0775) != 0) {
-            struct stat info {};
-            if (stat(current.c_str(), &info) != 0 || !S_ISDIR(info.st_mode)) {
+            struct stat st {};
+            if (stat(current.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
                 return false;
             }
         }
     }
 
-    struct stat info {};
-    return stat(path.c_str(), &info) == 0 && S_ISDIR(info.st_mode);
+    struct stat st {};
+    return stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
 }
 
-void AppendLog(const std::string& message) {
+void AppendLog(const char* format, ...) {
     if (g_logPath.empty()) return;
 
     FILE* file = std::fopen(g_logPath.c_str(), "ab");
-    if (!file) {
-        LOGE("Cannot open shader log: %s", g_logPath.c_str());
-        return;
-    }
+    if (!file) return;
 
-    std::fprintf(file, "%s\n", message.c_str());
+    char line[1024];
+    va_list args;
+    va_start(args, format);
+    std::vsnprintf(line, sizeof(line), format, args);
+    va_end(args);
+
+    std::fprintf(file, "%s\n", line);
     std::fclose(file);
 }
 
-bool ReadProfileFile(const std::string& path, std::string* output,
+bool ReadProfileFile(const std::string& path, std::string* result,
                      bool iniFormat) {
-    std::ifstream input(path.c_str(), std::ios::in);
+    std::ifstream input(path.c_str());
     if (!input.is_open()) return false;
 
     std::string line;
     while (std::getline(input, line)) {
-        std::string value = TrimAndUpper(line);
+        std::string value = TrimUpper(line);
+
         if (value.empty() || value[0] == '#' || value[0] == ';' ||
             value[0] == '[') {
             continue;
@@ -143,14 +149,14 @@ bool ReadProfileFile(const std::string& path, std::string* output,
             const size_t equal = value.find('=');
             if (equal == std::string::npos) continue;
 
-            const std::string key = TrimAndUpper(value.substr(0, equal));
+            const std::string key = TrimUpper(value.substr(0, equal));
             if (key != "PROFILE") continue;
 
-            value = TrimAndUpper(value.substr(equal + 1));
+            value = TrimUpper(value.substr(equal + 1));
         }
 
         if (IsValidProfile(value)) {
-            *output = value;
+            *result = value;
             return true;
         }
     }
@@ -158,26 +164,34 @@ bool ReadProfileFile(const std::string& path, std::string* output,
     return false;
 }
 
-void LoadSelectedProfile(const char* androidFilesPath) {
-    g_profile = "MEDIUM";
-
-    const std::string root(androidFilesPath ? androidFilesPath : "");
-    if (root.empty()) {
-        LOGE("AML Android data path is unavailable; profile defaults to MEDIUM");
-        return;
+void LoadProfile() {
+    // AML's MYMODCFG profile is the fallback; files/profile.txt overrides it.
+    if (cfg) {
+        const char* configured = cfg->GetString("Profile", "MEDIUM", "Graphics");
+        if (configured) {
+            const std::string value = TrimUpper(configured);
+            if (IsValidProfile(value)) g_profile = value;
+        }
     }
 
-    const std::string profileTxt = root + "/profile.txt";
-    const std::string packagedProfileTxt = root + "/shaders/profile.txt";
-    const std::string settingsIni = root + "/settings.ini";
+    const std::string profileTxt = g_filesPath + "/profile.txt";
+    const std::string packagedProfile = g_filesPath + "/shaders/profile.txt";
+    const std::string settingsIni = g_filesPath + "/settings.ini";
 
-    if (ReadProfileFile(profileTxt, &g_profile, false) ||
-        ReadProfileFile(packagedProfileTxt, &g_profile, false) ||
-        ReadProfileFile(settingsIni, &g_profile, true)) {
-        LOGI("Selected graphics profile: %s", g_profile.c_str());
-    } else {
-        LOGI("No valid profile found; using MEDIUM");
+    std::string fileProfile;
+    if (ReadProfileFile(profileTxt, &fileProfile, false) ||
+        ReadProfileFile(packagedProfile, &fileProfile, false) ||
+        ReadProfileFile(settingsIni, &fileProfile, true)) {
+        g_profile = fileProfile;
     }
+
+    if (cfg) {
+        ConfigEntry* entry = cfg->Bind("Profile", g_profile.c_str(), "Graphics");
+        if (entry) delete entry;
+        cfg->Save();
+    }
+
+    logger->Info("Graphics profile selected: %s", g_profile.c_str());
 }
 
 bool ReconstructShaderSource(GLsizei count,
@@ -185,35 +199,32 @@ bool ReconstructShaderSource(GLsizei count,
                              const GLint* lengths,
                              std::string* output) {
     if (!output || count < 0 ||
-        static_cast<size_t>(count) > kMaxShaderStrings) {
+        static_cast<size_t>(count) > kMaxShaderParts) {
         return false;
     }
 
     output->clear();
-
     if (count == 0) return true;
     if (!strings) return false;
 
     for (GLsizei i = 0; i < count; ++i) {
         const GLchar* part = strings[i];
-        if (!part) continue;
+        if (!part) return false;
 
         size_t partLength = 0;
-        if (lengths != nullptr) {
-            if (lengths[i] >= 0) {
-                partLength = static_cast<size_t>(lengths[i]);
-            } else {
-                partLength = std::strlen(part);
-            }
+        if (lengths && lengths[i] >= 0) {
+            partLength = static_cast<size_t>(lengths[i]);
         } else {
-            partLength = std::strlen(part);
+            partLength = strnlen(part, kMaxShaderBytes + 1);
+            if (partLength > kMaxShaderBytes) return false;
         }
 
-        if (partLength > kMaxShaderSourceBytes ||
-            output->size() > kMaxShaderSourceBytes - partLength) {
+        if (partLength > kMaxShaderBytes ||
+            output->size() > kMaxShaderBytes - partLength) {
             return false;
         }
 
+        // append(ptr, len) preserves explicit lengths and embedded NUL bytes.
         output->append(part, partLength);
     }
 
@@ -223,21 +234,21 @@ bool ReconstructShaderSource(GLsizei count,
 void QueueShaderDump(GLuint shader, GLsizei count,
                      const GLchar* const* strings, const GLint* lengths) {
     DumpItem item {};
-    item.sequence = g_nextDumpId.fetch_add(1, std::memory_order_relaxed);
+    item.id = g_nextDumpId.fetch_add(1, std::memory_order_relaxed);
     item.shader = shader;
-    item.sourceCount = count;
+    item.parts = count;
 
     if (!ReconstructShaderSource(count, strings, lengths, &item.source)) {
-        LOGE("Shader %u: source reconstruction failed or exceeded size limit",
-             static_cast<unsigned>(shader));
+        AppendLog("CAPTURE_REJECTED shader=%u count=%d reason=invalid_or_oversized",
+                  static_cast<unsigned>(shader), static_cast<int>(count));
         return;
     }
 
     {
         std::lock_guard<std::mutex> lock(g_queueMutex);
         if (g_dumpQueue.size() >= kMaxQueuedDumps) {
-            LOGE("Shader dump queue full; dropping shader %u",
-                 static_cast<unsigned>(shader));
+            AppendLog("QUEUE_FULL shader=%u id=%llu",
+                      static_cast<unsigned>(shader), item.id);
             return;
         }
         g_dumpQueue.emplace_back(std::move(item));
@@ -247,7 +258,7 @@ void QueueShaderDump(GLuint shader, GLsizei count,
 }
 
 void DumpWorker() {
-    while (g_workerRunning.load(std::memory_order_acquire)) {
+    for (;;) {
         DumpItem item;
 
         {
@@ -257,85 +268,56 @@ void DumpWorker() {
                        !g_workerRunning.load(std::memory_order_acquire);
             });
 
-            if (g_dumpQueue.empty()) {
-                continue;
+            if (g_dumpQueue.empty() &&
+                !g_workerRunning.load(std::memory_order_acquire)) {
+                return;
             }
 
+            if (g_dumpQueue.empty()) continue;
             item = std::move(g_dumpQueue.front());
             g_dumpQueue.pop_front();
         }
 
         char filename[64];
-        std::snprintf(filename, sizeof(filename), "shader_%06llu.glsl",
-                      item.sequence);
-
+        std::snprintf(filename, sizeof(filename), "shader_%06llu.glsl", item.id);
         const std::string fullPath = g_dumpDirectory + "/" + filename;
-        FILE* output = std::fopen(fullPath.c_str(), "wb");
 
-        if (!output) {
-            char message[256];
-            std::snprintf(message, sizeof(message),
-                          "ERROR open_failed file=%s shader=%u",
-                          fullPath.c_str(),
-                          static_cast<unsigned>(item.shader));
-            AppendLog(message);
+        FILE* file = std::fopen(fullPath.c_str(), "wb");
+        if (!file) {
+            AppendLog("DUMP_ERROR id=%llu shader=%u errno=%d",
+                      item.id, static_cast<unsigned>(item.shader), errno);
             continue;
         }
 
-        const size_t written = std::fwrite(
-            item.source.data(), 1, item.source.size(), output);
-        const bool writeOk = written == item.source.size() &&
-                             std::fflush(output) == 0;
-        std::fclose(output);
+        const size_t written =
+            std::fwrite(item.source.data(), 1, item.source.size(), file);
+        const bool ok = written == item.source.size() &&
+                        std::fflush(file) == 0;
+        std::fclose(file);
 
-        char logLine[320];
-        std::snprintf(
-            logLine, sizeof(logLine),
-            "%s id=%llu shader=%u parts=%d bytes=%u file=%s",
-            writeOk ? "DUMP_OK" : "DUMP_PARTIAL",
-            item.sequence,
-            static_cast<unsigned>(item.shader),
-            static_cast<int>(item.sourceCount),
-            static_cast<unsigned>(written),
-            filename);
-
-        AppendLog(logLine);
-        if (!writeOk) {
-            LOGE("Incomplete shader dump: %s", fullPath.c_str());
-        }
-    }
-
-    // Drain already queued items before the worker exits.
-    for (;;) {
-        DumpItem item;
-        {
-            std::lock_guard<std::mutex> lock(g_queueMutex);
-            if (g_dumpQueue.empty()) break;
-            item = std::move(g_dumpQueue.front());
-            g_dumpQueue.pop_front();
-        }
-
-        char filename[64];
-        std::snprintf(filename, sizeof(filename), "shader_%06llu.glsl",
-                      item.sequence);
-        const std::string fullPath = g_dumpDirectory + "/" + filename;
-
-        FILE* output = std::fopen(fullPath.c_str(), "wb");
-        if (output) {
-            std::fwrite(item.source.data(), 1, item.source.size(), output);
-            std::fclose(output);
-        }
+        AppendLog("%s id=%llu shader=%u parts=%d bytes=%u file=%s",
+                  ok ? "DUMP_OK" : "DUMP_PARTIAL",
+                  item.id, static_cast<unsigned>(item.shader),
+                  static_cast<int>(item.parts),
+                  static_cast<unsigned>(written), filename);
     }
 }
 
-void GlShaderSourceHook(GLuint shader, GLsizei count,
-                        const GLchar* const* strings, const GLint* lengths) {
-    // Capture a copy before forwarding. Never modify the game's input buffers.
-    QueueShaderDump(shader, count, strings, lengths);
+void StartDumpWorker() {
+    if (g_workerRunning.exchange(true, std::memory_order_acq_rel)) return;
 
-    if (g_originalGlShaderSource) {
-        g_originalGlShaderSource(shader, count, strings, lengths);
+    try {
+        g_dumpThread = std::thread(DumpWorker);
+    } catch (...) {
+        g_workerRunning.store(false, std::memory_order_release);
+        logger->Error("Unable to start shader dump worker");
     }
+}
+
+void StopDumpWorker() {
+    if (!g_workerRunning.exchange(false, std::memory_order_acq_rel)) return;
+    g_queueCondition.notify_all();
+    if (g_dumpThread.joinable()) g_dumpThread.join();
 }
 
 void InitializeDumpSequence() {
@@ -345,7 +327,7 @@ void InitializeDumpSequence() {
         struct dirent* entry = nullptr;
         while ((entry = readdir(directory)) != nullptr) {
             unsigned long long id = 0;
-            char trailing = '\\0';
+            char trailing = '\0';
             if (std::sscanf(entry->d_name, "shader_%llu.glsl%c", &id, &trailing) == 1 &&
                 id > highest) {
                 highest = id;
@@ -353,112 +335,209 @@ void InitializeDumpSequence() {
         }
         closedir(directory);
     }
+
     g_nextDumpId.store(highest + 1, std::memory_order_relaxed);
 }
 
-bool StartDumpWorker() {
-    if (g_workerRunning.exchange(true, std::memory_order_acq_rel)) {
-        return true;
-    }
+int FindGameModule(struct dl_phdr_info* info, size_t, void* opaque) {
+    ModuleSearch* search = static_cast<ModuleSearch*>(opaque);
+    if (!info || !search) return 0;
 
-    try {
-        g_dumpThread = std::thread(DumpWorker);
-    } catch (...) {
-        g_workerRunning.store(false, std::memory_order_release);
-        LOGE("Could not start shader dump worker thread");
+    const char* name = info->dlpi_name ? info->dlpi_name : "";
+    const bool nameMatches = std::strstr(name, "libGTASA.so") != nullptr;
+    const bool baseMatches =
+        search->expectedBase != 0 &&
+        static_cast<uintptr_t>(info->dlpi_addr) == search->expectedBase;
+
+    if (!nameMatches && !baseMatches) return 0;
+    if (search->expectedBase && !baseMatches) return 0;
+
+    search->foundBase = static_cast<uintptr_t>(info->dlpi_addr);
+    search->phdrs = info->dlpi_phdr;
+    search->phnum = info->dlpi_phnum;
+    return 1;
+}
+
+uintptr_t ResolveDynamicPointer(uintptr_t base, Elf32_Addr value) {
+    const uintptr_t pointer = static_cast<uintptr_t>(value);
+    return pointer < base ? base + pointer : pointer;
+}
+
+bool FindGlShaderSourcePltSlot(uintptr_t gameBase, uintptr_t* slotAddress) {
+    if (!gameBase || !slotAddress) return false;
+
+    ModuleSearch module {};
+    module.expectedBase = gameBase;
+    dl_iterate_phdr(FindGameModule, &module);
+
+    if (!module.phdrs || !module.foundBase) {
+        logger->Error("Could not enumerate libGTASA.so program headers");
         return false;
     }
 
-    return true;
-}
-
-void StopDumpWorker() {
-    if (!g_workerRunning.exchange(false, std::memory_order_acq_rel)) {
-        return;
+    const Elf32_Dyn* dynamic = nullptr;
+    for (Elf32_Half i = 0; i < module.phnum; ++i) {
+        const Elf32_Phdr& phdr = module.phdrs[i];
+        if (phdr.p_type == PT_DYNAMIC) {
+            dynamic = reinterpret_cast<const Elf32_Dyn*>(
+                module.foundBase + phdr.p_vaddr);
+            break;
+        }
     }
 
-    g_queueCondition.notify_all();
-    if (g_dumpThread.joinable()) {
-        g_dumpThread.join();
+    if (!dynamic) {
+        logger->Error("libGTASA.so has no PT_DYNAMIC segment");
+        return false;
+    }
+
+    uintptr_t symtabAddress = 0;
+    uintptr_t strtabAddress = 0;
+    uintptr_t jumpRelAddress = 0;
+    size_t jumpRelSize = 0;
+    Elf32_Sword pltRelType = 0;
+
+    for (size_t i = 0; i < 4096 && dynamic[i].d_tag != DT_NULL; ++i) {
+        switch (dynamic[i].d_tag) {
+            case DT_SYMTAB:
+                symtabAddress = ResolveDynamicPointer(
+                    module.foundBase, dynamic[i].d_un.d_ptr);
+                break;
+            case DT_STRTAB:
+                strtabAddress = ResolveDynamicPointer(
+                    module.foundBase, dynamic[i].d_un.d_ptr);
+                break;
+            case DT_JMPREL:
+                jumpRelAddress = ResolveDynamicPointer(
+                    module.foundBase, dynamic[i].d_un.d_ptr);
+                break;
+            case DT_PLTRELSZ:
+                jumpRelSize = static_cast<size_t>(dynamic[i].d_un.d_val);
+                break;
+            case DT_PLTREL:
+                pltRelType = static_cast<Elf32_Sword>(dynamic[i].d_un.d_val);
+                break;
+            default:
+                break;
+        }
+    }
+
+    if (!symtabAddress || !strtabAddress ||
+        !jumpRelAddress || !jumpRelSize) {
+        logger->Error("libGTASA.so is missing required PLT relocation tables");
+        return false;
+    }
+
+    const Elf32_Sym* symbols =
+        reinterpret_cast<const Elf32_Sym*>(symtabAddress);
+    const char* strings = reinterpret_cast<const char*>(strtabAddress);
+
+    if (pltRelType == DT_REL) {
+        const Elf32_Rel* rel =
+            reinterpret_cast<const Elf32_Rel*>(jumpRelAddress);
+        const size_t count = jumpRelSize / sizeof(Elf32_Rel);
+
+        for (size_t i = 0; i < count; ++i) {
+            const unsigned type = ELF32_R_TYPE(rel[i].r_info);
+            if (type != R_ARM_JUMP_SLOT && type != R_ARM_GLOB_DAT) continue;
+
+            const unsigned symbolIndex = ELF32_R_SYM(rel[i].r_info);
+            const char* symbolName = strings + symbols[symbolIndex].st_name;
+            if (std::strcmp(symbolName, "glShaderSource") == 0) {
+                *slotAddress = module.foundBase + rel[i].r_offset;
+                return true;
+            }
+        }
+    } else if (pltRelType == DT_RELA) {
+        const Elf32_Rela* rel =
+            reinterpret_cast<const Elf32_Rela*>(jumpRelAddress);
+        const size_t count = jumpRelSize / sizeof(Elf32_Rela);
+
+        for (size_t i = 0; i < count; ++i) {
+            const unsigned type = ELF32_R_TYPE(rel[i].r_info);
+            if (type != R_ARM_JUMP_SLOT && type != R_ARM_GLOB_DAT) continue;
+
+            const unsigned symbolIndex = ELF32_R_SYM(rel[i].r_info);
+            const char* symbolName = strings + symbols[symbolIndex].st_name;
+            if (std::strcmp(symbolName, "glShaderSource") == 0) {
+                *slotAddress = module.foundBase + rel[i].r_offset;
+                return true;
+            }
+        }
+    }
+
+    logger->Error("No glShaderSource PLT relocation found in libGTASA.so");
+    return false;
+}
+
+void GlShaderSourceHook(GLuint shader, GLsizei count,
+                        const GLchar* const* strings, const GLint* lengths) {
+    // Copy before forwarding; original OpenGL arguments remain untouched.
+    QueueShaderDump(shader, count, strings, lengths);
+
+    if (g_originalGlShaderSource) {
+        g_originalGlShaderSource(shader, count, strings, lengths);
     }
 }
 
 bool InstallShaderSourceHook() {
-    if (!aml) {
-        LOGE("AML interface unavailable");
+    const uintptr_t gameBase = aml->GetLib("libGTASA.so");
+    if (!gameBase) {
+        logger->Error("libGTASA.so was not found");
         return false;
     }
 
-    void* gameHandle = aml->GetLibHandle("libGTASA.so");
-    if (!gameHandle) {
-        LOGE("Could not obtain libGTASA.so handle");
-        return false;
-    }
-
-    // Resolve the GLES entry point used by the game's PLT relocation.
-    void* glAddress = dlsym(RTLD_DEFAULT, "glShaderSource");
-    if (!glAddress) {
-        void* glesHandle = dlopen("libGLESv2.so", RTLD_NOW);
-        if (glesHandle) {
-            glAddress = dlsym(glesHandle, "glShaderSource");
-        }
-    }
-
-    if (!glAddress) {
-        LOGE("Could not resolve glShaderSource from GLESv2");
+    uintptr_t pltSlot = 0;
+    if (!FindGlShaderSourcePltSlot(gameBase, &pltSlot)) {
         return false;
     }
 
     const bool hooked = aml->HookPLT(
-        gameHandle,
-        glAddress,
+        reinterpret_cast<void*>(pltSlot),
+        reinterpret_cast<void*>(&GlShaderSourceHook),
         reinterpret_cast<void**>(&g_originalGlShaderSource));
 
     if (!hooked || !g_originalGlShaderSource) {
-        LOGE("HookPLT failed: libGTASA.so may not contain a glShaderSource PLT relocation");
         g_originalGlShaderSource = nullptr;
+        logger->Error("AML HookPLT could not hook glShaderSource at %p",
+                      reinterpret_cast<void*>(pltSlot));
         return false;
     }
 
-    g_hookInstalled.store(true, std::memory_order_release);
-    LOGI("glShaderSource PLT hook installed successfully");
+    logger->Info("glShaderSource PLT hook installed at %p; original=%p",
+                 reinterpret_cast<void*>(pltSlot),
+                 reinterpret_cast<void*>(g_originalGlShaderSource));
     return true;
 }
 
 } // namespace
 
 ON_MOD_LOAD() {
-    if (!aml) {
-        LOGE("AML interface is unavailable");
-        return;
-    }
+    logger->SetTag("GTASA MaliG52 Shaders");
 
     const char* filesPath = aml->GetAndroidDataPath();
     if (!filesPath || !*filesPath) {
-        LOGE("GetAndroidDataPath returned an empty path");
+        logger->Error("AML GetAndroidDataPath returned an empty path");
         return;
     }
 
-    LoadSelectedProfile(filesPath);
+    g_filesPath = filesPath;
+    LoadProfile();
 
-    g_dumpDirectory = std::string(filesPath) + "/shader_dump";
+    g_dumpDirectory = g_filesPath + "/shader_dump";
     g_logPath = g_dumpDirectory + "/shader_log.txt";
 
     if (!MakeDirectories(g_dumpDirectory)) {
-        LOGE("Could not create shader dump directory: %s",
-             g_dumpDirectory.c_str());
+        logger->Error("Cannot create shader dump directory: %s",
+                      g_dumpDirectory.c_str());
         return;
     }
 
-    char startupLine[256];
-    std::snprintf(startupLine, sizeof(startupLine),
-                  "START profile=%s directory=%s",
-                  g_profile.c_str(), g_dumpDirectory.c_str());
-    AppendLog(startupLine);
-
     InitializeDumpSequence();
+    AppendLog("START profile=%s files=%s", g_profile.c_str(),
+              g_filesPath.c_str());
 
-    if (!StartDumpWorker()) {
+    StartDumpWorker();
+    if (!g_workerRunning.load(std::memory_order_acquire)) {
         AppendLog("ERROR dump_worker_start_failed");
         return;
     }
@@ -469,16 +548,10 @@ ON_MOD_LOAD() {
         return;
     }
 
-    // HookPLT exposes no removal token. Keep the capture worker alive for
-    // the lifetime of the game process.
-    if (g_dumpThread.joinable()) {
-        g_dumpThread.detach();
-    }
+    // AML keeps this module loaded for the game process; detach the worker
+    // because HookPLT has no public unhook token in the AML interface.
+    if (g_dumpThread.joinable()) g_dumpThread.detach();
 
-    char success[128];
-    std::snprintf(success, sizeof(success),
-                  "Shader capture active; profile=%s", g_profile.c_str());
-    LOGI("%s", success);
-    aml->ShowToast(false, "%s", success);
+    logger->Info("Shader capture active. Profile: %s", g_profile.c_str());
+    aml->ShowToast(false, "Shader capture active: %s", g_profile.c_str());
 }
-
