@@ -38,12 +38,21 @@ jobs:
           file build/libs/armeabi-v7a/libGTASAMaliG52Shaders.so
           readelf -h build/libs/armeabi-v7a/libGTASAMaliG52Shaders.so | grep -E 'Class:|Machine:'
 
-      - name: Stage package
+      - name: Stage installable package
         run: |
-          mkdir -p dist/mod dist/files
-          cp build/libs/armeabi-v7a/libGTASAMaliG52Shaders.so dist/mod/
+          rm -rf dist
+          mkdir -p dist/mods dist/files
+          cp build/libs/armeabi-v7a/libGTASAMaliG52Shaders.so dist/mods/
           cp -R files/shaders dist/files/
+          test -s dist/mods/libGTASAMaliG52Shaders.so
+          test -s dist/files/shaders/profile.txt
           cd dist && zip -qr ../GTASA_MaliG52_ARM32.zip .
+
+      - name: Verify package layout
+        run: |
+          unzip -l GTASA_MaliG52_ARM32.zip
+          unzip -l GTASA_MaliG52_ARM32.zip | grep -q 'mods/libGTASAMaliG52Shaders.so'
+          unzip -l GTASA_MaliG52_ARM32.zip | grep -q 'files/shaders/profile.txt'
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
