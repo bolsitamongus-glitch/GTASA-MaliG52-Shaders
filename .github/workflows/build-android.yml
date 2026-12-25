@@ -44,8 +44,10 @@ jobs:
           mkdir -p dist/mods dist/files
           cp build/libs/armeabi-v7a/libGTASAMaliG52Shaders.so dist/mods/
           cp -R files/shaders dist/files/
+          cp files/settings.ini dist/files/settings.ini
           test -s dist/mods/libGTASAMaliG52Shaders.so
           test -s dist/files/shaders/profile.txt
+          test -s dist/files/settings.ini
           cd dist && zip -qr ../GTASA_MaliG52_ARM32.zip .
 
       - name: Verify package layout
@@ -53,6 +55,7 @@ jobs:
           unzip -l GTASA_MaliG52_ARM32.zip
           unzip -l GTASA_MaliG52_ARM32.zip | grep -q 'mods/libGTASAMaliG52Shaders.so'
           unzip -l GTASA_MaliG52_ARM32.zip | grep -q 'files/shaders/profile.txt'
+          unzip -l GTASA_MaliG52_ARM32.zip | grep -q 'files/settings.ini'
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
