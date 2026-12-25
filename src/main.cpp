@@ -168,9 +168,11 @@ void LoadSelectedProfile(const char* androidFilesPath) {
     }
 
     const std::string profileTxt = root + "/profile.txt";
+    const std::string packagedProfileTxt = root + "/shaders/profile.txt";
     const std::string settingsIni = root + "/settings.ini";
 
     if (ReadProfileFile(profileTxt, &g_profile, false) ||
+        ReadProfileFile(packagedProfileTxt, &g_profile, false) ||
         ReadProfileFile(settingsIni, &g_profile, true)) {
         LOGI("Selected graphics profile: %s", g_profile.c_str());
     } else {
