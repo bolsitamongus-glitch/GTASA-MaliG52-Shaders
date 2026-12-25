@@ -14,6 +14,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <sys/stat.h>
@@ -445,6 +446,12 @@ ON_MOD_LOAD() {
         return;
     }
 
+    // HookPLT exposes no removal token. Keep the capture worker alive for
+    // the lifetime of the game process.
+    if (g_dumpThread.joinable()) {
+        g_dumpThread.detach();
+    }
+
     char success[128];
     std::snprintf(success, sizeof(success),
                   "Shader capture active; profile=%s", g_profile.c_str());
@@ -452,9 +459,3 @@ ON_MOD_LOAD() {
     aml->ShowToast(false, "%s", success);
 }
 
-ON_MOD_UNLOAD() {
-    // AML's HookPLT API does not return a hook token here; do not attempt an
-    // unsafe manual GOT restoration. Stop capture only after queued dumps drain.
-    StopDumpWorker();
-    LOGI("Shader capture worker stopped");
-}
