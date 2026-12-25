@@ -486,11 +486,102 @@ bool FindGlShaderSourcePltSlot(uintptr_t gameBase, uintptr_t* slotAddress) {
 }
 
 
+
+const char* ClassifyShader(const std::string& source) {
+    std::string lower = source;
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (lower.find("water") != std::string::npos || lower.find("envmap") != std::string::npos)
+        return "water/reflection";
+    if (lower.find("specular") != std::string::npos || lower.find("vehicle") != std::string::npos ||
+        lower.find("reflection") != std::string::npos) return "vehicle/specular";
+    if (lower.find("fog") != std::string::npos || lower.find("sun") != std::string::npos ||
+        lower.find("lighting") != std::string::npos) return "world/lighting";
+    return "postprocess/color";
+}
+
+bool ApplyGles2Grade(std::string* source) {
+    if (!source || source->find("gl_FragColor") == std::string::npos ||
+        source->find("void main") == std::string::npos ||
+        source->find("MALI_G52_GRADE") != std::string::npos) return false;
+
+    float contrast = 1.0f, saturation = 1.0f, warm = 0.0f;
+    if (g_profile == "LOW") { contrast = 1.025f; saturation = 1.025f; }
+    else if (g_profile == "MEDIUM") { contrast = 1.045f; saturation = 1.06f; warm = 0.006f; }
+    else if (g_profile == "HIGH") { contrast = 1.065f; saturation = 1.09f; warm = 0.009f; }
+    else if (g_profile == "ULTRA") { contrast = 1.08f; saturation = 1.12f; warm = 0.012f; }
+
+    char grade[640];
+    std::snprintf(grade, sizeof(grade),
+        "\n// MALI_G52_GRADE: GLES 2.0 safe color transform\n"
+        "vec4 MaliG52Grade(vec4 c) {\n"
+        "  mediump float l = dot(c.rgb, vec3(0.299, 0.587, 0.114));\n"
+        "  mediump vec3 s = mix(vec3(l), c.rgb, %.4f);\n"
+        "  s = (s - vec3(0.5)) * %.4f + vec3(0.5);\n"
+        "  s += vec3(%.4f, 0.0, -%.4f);\n"
+        "  return vec4(clamp(s, 0.0, 1.0), c.a);\n"
+        "}\n", saturation, contrast, warm, warm);
+
+    const size_t mainPos = source->find("void main");
+    source->insert(mainPos, grade);
+
+    size_t search = 0;
+    bool changed = false;
+    while ((search = source->find("gl_FragColor", search)) != std::string::npos) {
+        size_t equal = source->find('=', search + 12);
+        if (equal == std::string::npos) break;
+        if (equal + 1 < source->size() && (*source)[equal + 1] == '=') {
+            search = equal + 2;
+            continue;
+        }
+        size_t end = equal + 1;
+        int depth = 0;
+        for (; end < source->size(); ++end) {
+            const char ch = (*source)[end];
+            if (ch == '(' || ch == '[') ++depth;
+            else if (ch == ')' || ch == ']') --depth;
+            else if (ch == ';' && depth == 0) break;
+        }
+        if (end >= source->size()) break;
+        std::string expression = source->substr(equal + 1, end - equal - 1);
+        if (expression.find("MaliG52Grade") == std::string::npos &&
+            expression.find("gl_FragColor") == std::string::npos) {
+            source->replace(equal + 1, end - equal - 1,
+                            " MaliG52Grade(" + expression + ")");
+            changed = true;
+            search = equal + 20;
+        } else {
+            search = end + 1;
+        }
+    }
+    if (!changed) {
+        const size_t marker = source->find("// MALI_G52_GRADE");
+        if (marker != std::string::npos) source->erase(marker, std::strlen(grade));
+    }
+    return changed;
+}
+
+void ForwardShaderSource(GlShaderSourceFn original, GLuint shader, GLsizei count,
+                         const GLchar* const* strings, const GLint* lengths) {
+    if (!original) return;
+    std::string source;
+    if (ReconstructShaderSource(count, strings, lengths, &source) &&
+        ApplyGles2Grade(&source)) {
+        const char* category = ClassifyShader(source);
+        const GLchar* modified = source.c_str();
+        const GLint modifiedLength = static_cast<GLint>(source.size());
+        original(shader, 1, &modified, &modifiedLength);
+        AppendLog("GLSL_MODIFIED profile=%s category=%s bytes=%u",
+                  g_profile.c_str(), category, static_cast<unsigned>(source.size()));
+        return;
+    }
+    original(shader, count, strings, lengths);
+}
+
 void GlesShaderSourceHook(GLuint shader, GLsizei count,
                           const GLchar* const* strings, const GLint* lengths) {
     if (g_dumpEnabled) QueueShaderDump(shader, count, strings, lengths);
-    if (g_originalGlesShaderSource)
-        g_originalGlesShaderSource(shader, count, strings, lengths);
+    ForwardShaderSource(g_originalGlesShaderSource, shader, count, strings, lengths);
 }
 
 void GlShaderSourceHook(GLuint shader, GLsizei count,
@@ -498,9 +589,7 @@ void GlShaderSourceHook(GLuint shader, GLsizei count,
     // Copy before forwarding; original OpenGL arguments remain untouched.
     if (g_dumpEnabled) QueueShaderDump(shader, count, strings, lengths);
 
-    if (g_originalGlShaderSource) {
-        g_originalGlShaderSource(shader, count, strings, lengths);
-    }
+    ForwardShaderSource(g_originalGlShaderSource, shader, count, strings, lengths);
 }
 
 bool InstallShaderSourceHook() {
