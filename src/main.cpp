@@ -3,6 +3,7 @@
 #include <GLES2/gl2.h>
 #include <android/log.h>
 #include <dlfcn.h>
+#include <dirent.h>
 
 #include <atomic>
 #include <condition_variable>
@@ -335,6 +336,24 @@ void GlShaderSourceHook(GLuint shader, GLsizei count,
     }
 }
 
+void InitializeDumpSequence() {
+    unsigned long long highest = 0;
+    DIR* directory = opendir(g_dumpDirectory.c_str());
+    if (directory) {
+        struct dirent* entry = nullptr;
+        while ((entry = readdir(directory)) != nullptr) {
+            unsigned long long id = 0;
+            char trailing = '\\0';
+            if (std::sscanf(entry->d_name, "shader_%llu.glsl%c", &id, &trailing) == 1 &&
+                id > highest) {
+                highest = id;
+            }
+        }
+        closedir(directory);
+    }
+    g_nextDumpId.store(highest + 1, std::memory_order_relaxed);
+}
+
 bool StartDumpWorker() {
     if (g_workerRunning.exchange(true, std::memory_order_acq_rel)) {
         return true;
@@ -434,6 +453,8 @@ ON_MOD_LOAD() {
                   "START profile=%s directory=%s",
                   g_profile.c_str(), g_dumpDirectory.c_str());
     AppendLog(startupLine);
+
+    InitializeDumpSequence();
 
     if (!StartDumpWorker()) {
         AppendLog("ERROR dump_worker_start_failed");
