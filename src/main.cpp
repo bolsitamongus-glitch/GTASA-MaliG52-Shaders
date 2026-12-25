@@ -19,6 +19,7 @@
 #include <string>
 #include <thread>
 #include <utility>
+#include <algorithm>
 
 #include <dirent.h>
 #include <sys/stat.h>
@@ -62,6 +63,8 @@ std::string g_filesPath;
 std::string g_dumpDirectory;
 std::string g_logPath;
 std::string g_profile = "MEDIUM";
+bool g_dumpEnabled = false;
+GlShaderSourceFn g_originalGlesShaderSource = nullptr;
 
 bool IsValidProfile(const std::string& value) {
     return value == "LOW" || value == "MEDIUM" ||
@@ -163,6 +166,21 @@ bool ReadProfileFile(const std::string& path, std::string* result,
         }
     }
 
+    return false;
+}
+
+bool ReadDumpSetting(const std::string& path) {
+    std::ifstream input(path.c_str());
+    std::string line;
+    while (std::getline(input, line)) {
+        std::string value = TrimUpper(line);
+        const size_t equal = value.find('=');
+        if (equal == std::string::npos) continue;
+        if (TrimUpper(value.substr(0, equal)) == "DUMPSHADERS") {
+            value = TrimUpper(value.substr(equal + 1));
+            return value == "1" || value == "TRUE" || value == "YES" || value == "ON";
+        }
+    }
     return false;
 }
 
@@ -467,10 +485,18 @@ bool FindGlShaderSourcePltSlot(uintptr_t gameBase, uintptr_t* slotAddress) {
     return false;
 }
 
+
+void GlesShaderSourceHook(GLuint shader, GLsizei count,
+                          const GLchar* const* strings, const GLint* lengths) {
+    if (g_dumpEnabled) QueueShaderDump(shader, count, strings, lengths);
+    if (g_originalGlesShaderSource)
+        g_originalGlesShaderSource(shader, count, strings, lengths);
+}
+
 void GlShaderSourceHook(GLuint shader, GLsizei count,
                         const GLchar* const* strings, const GLint* lengths) {
     // Copy before forwarding; original OpenGL arguments remain untouched.
-    QueueShaderDump(shader, count, strings, lengths);
+    if (g_dumpEnabled) QueueShaderDump(shader, count, strings, lengths);
 
     if (g_originalGlShaderSource) {
         g_originalGlShaderSource(shader, count, strings, lengths);
@@ -504,6 +530,22 @@ bool InstallShaderSourceHook() {
     logger->Info("glShaderSource PLT hook installed at %p; original=%p",
                  reinterpret_cast<void*>(pltSlot),
                  reinterpret_cast<void*>(g_originalGlShaderSource));
+
+    // Backup path for calls resolved with dlsym instead of the game's PLT.
+    void* glesHandle = aml->GetLibHandle("libGLESv2.so");
+    uintptr_t glesSymbol = glesHandle ? aml->GetSym(glesHandle, "glShaderSource") : 0;
+    if (glesSymbol) {
+        const bool directHooked = aml->Hook(reinterpret_cast<void*>(glesSymbol),
+            reinterpret_cast<void*>(&GlesShaderSourceHook),
+            reinterpret_cast<void**>(&g_originalGlesShaderSource));
+        AppendLog("HOOK_GLES_EXPORT_%s address=%p",
+                  directHooked && g_originalGlesShaderSource ? "OK" : "FAIL",
+                  reinterpret_cast<void*>(glesSymbol));
+        if (!directHooked || !g_originalGlesShaderSource)
+            logger->Error("Direct GLES glShaderSource fallback failed");
+    } else {
+        AppendLog("HOOK_GLES_EXPORT_MISSING");
+    }
     return true;
 }
 
@@ -520,6 +562,7 @@ ON_MOD_LOAD() {
 
     g_filesPath = filesPath;
     LoadProfile();
+    g_dumpEnabled = ReadDumpSetting(g_filesPath + "/settings.ini");
 
     g_dumpDirectory = g_filesPath + "/shader_dump";
     g_logPath = g_dumpDirectory + "/shader_log.txt";
@@ -531,25 +574,27 @@ ON_MOD_LOAD() {
     }
 
     InitializeDumpSequence();
-    AppendLog("START profile=%s files=%s", g_profile.c_str(),
-              g_filesPath.c_str());
+    AppendLog("START profile=%s dump=%d files=%s", g_profile.c_str(),
+              g_dumpEnabled ? 1 : 0, g_filesPath.c_str());
 
-    StartDumpWorker();
-    if (!g_workerRunning.load(std::memory_order_acquire)) {
-        AppendLog("ERROR dump_worker_start_failed");
-        return;
+    if (g_dumpEnabled) {
+        StartDumpWorker();
+        if (!g_workerRunning.load(std::memory_order_acquire)) {
+            AppendLog("ERROR dump_worker_start_failed");
+            return;
+        }
     }
 
     if (!InstallShaderSourceHook()) {
         AppendLog("ERROR glShaderSource_hook_install_failed");
-        StopDumpWorker();
+        if (g_dumpEnabled) StopDumpWorker();
         return;
     }
 
     // AML keeps this module loaded for the game process; detach the worker
     // because HookPLT has no public unhook token in the AML interface.
-    if (g_dumpThread.joinable()) g_dumpThread.detach();
+    if (g_dumpEnabled && g_dumpThread.joinable()) g_dumpThread.detach();
 
-    logger->Info("Shader capture active. Profile: %s", g_profile.c_str());
+    logger->Info("Shader hook active. Profile: %s; dump=%s", g_profile.c_str(), g_dumpEnabled ? "ON" : "OFF");
     aml->ShowToast(false, "Shader capture active: %s", g_profile.c_str());
 }
