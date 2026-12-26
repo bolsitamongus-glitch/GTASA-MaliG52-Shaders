@@ -641,9 +641,25 @@ bool InstallShaderSourceHook() {
 } // namespace
 
 ON_MOD_LOAD() {
+    // Bootstrap probe: this must run before config parsing, ELF scans or workers.
     logger->SetTag("GTASA MaliG52 Shaders");
+    aml->ShowToast(false, "MaliG52: ON_MOD_LOAD reached");
 
     const char* filesPath = aml->GetAndroidDataPath();
+    if (filesPath && *filesPath) {
+        char probePath[1024];
+        const int probeLength = std::snprintf(
+            probePath, sizeof(probePath), "%s/GTASA_MaliG52_load_test.txt",
+            filesPath);
+        if (probeLength > 0 &&
+            static_cast<size_t>(probeLength) < sizeof(probePath)) {
+            FILE* probe = std::fopen(probePath, "wb");
+            if (probe) {
+                std::fprintf(probe, "ON_MOD_LOAD reached\\n");
+                std::fclose(probe);
+            }
+        }
+    }
     if (!filesPath || !*filesPath) {
         logger->Error("AML GetAndroidDataPath returned an empty path");
         return;
