@@ -655,7 +655,7 @@ ON_MOD_LOAD() {
             static_cast<size_t>(probeLength) < sizeof(probePath)) {
             FILE* probe = std::fopen(probePath, "wb");
             if (probe) {
-                std::fprintf(probe, "ON_MOD_LOAD reached\\n");
+                std::fprintf(probe, "ON_MOD_LOAD reached\n");
                 std::fclose(probe);
             }
         }
