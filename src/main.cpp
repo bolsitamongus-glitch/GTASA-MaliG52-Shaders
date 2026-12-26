@@ -642,8 +642,8 @@ bool InstallShaderSourceHook() {
 
 ON_MOD_LOAD() {
     // Bootstrap probe: this must run before config parsing, ELF scans or workers.
-    logger->SetTag("GTASA MaliG52 Shaders");
     aml->ShowToast(false, "MaliG52: ON_MOD_LOAD reached");
+    logger->SetTag("GTASA MaliG52 Shaders");
 
     const char* filesPath = aml->GetAndroidDataPath();
     if (filesPath && *filesPath) {
