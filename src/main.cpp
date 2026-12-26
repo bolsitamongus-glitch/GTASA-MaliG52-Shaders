@@ -672,27 +672,33 @@ ON_MOD_LOAD() {
     g_dumpDirectory = g_filesPath + "/shader_dump";
     g_logPath = g_dumpDirectory + "/shader_log.txt";
 
-    if (!MakeDirectories(g_dumpDirectory)) {
-        logger->Error("Cannot create shader dump directory: %s",
+    // Diagnostics are optional. A denied/failed dump directory must never
+    // prevent the graphics hook from being installed.
+    const bool dumpDirectoryReady = MakeDirectories(g_dumpDirectory);
+    if (!dumpDirectoryReady) {
+        g_dumpEnabled = false;
+        logger->Error("Shader dump directory unavailable; continuing without dumps: %s",
                       g_dumpDirectory.c_str());
-        return;
+        g_logPath.clear();
+    } else {
+        InitializeDumpSequence();
+        AppendLog("START profile=%s dump=%d files=%s", g_profile.c_str(),
+                  g_dumpEnabled ? 1 : 0, g_filesPath.c_str());
     }
 
-    InitializeDumpSequence();
-    AppendLog("START profile=%s dump=%d files=%s", g_profile.c_str(),
-              g_dumpEnabled ? 1 : 0, g_filesPath.c_str());
-
-    if (g_dumpEnabled) {
+    if (g_dumpEnabled && dumpDirectoryReady) {
         StartDumpWorker();
         if (!g_workerRunning.load(std::memory_order_acquire)) {
-            AppendLog("ERROR dump_worker_start_failed");
-            return;
+            g_dumpEnabled = false;
+            logger->Error("Shader dump worker failed; continuing without dumps");
         }
     }
 
+    // Install graphics interception regardless of diagnostic filesystem state.
     if (!InstallShaderSourceHook()) {
         AppendLog("ERROR glShaderSource_hook_install_failed");
         if (g_dumpEnabled) StopDumpWorker();
+        logger->Error("No supported shader-source hook was installed");
         return;
     }
 
