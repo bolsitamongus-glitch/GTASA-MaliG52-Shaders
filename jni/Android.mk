@@ -15,7 +15,7 @@ LOCAL_SRC_FILES := \
     ../third_party/AML/mod/config.cpp
 
 LOCAL_CFLAGS += -O2 -mfloat-abi=softfp -DNDEBUG
-LOCAL_CPPFLAGS += -fexceptions -frtti -std=c++17 -std=c++17
+LOCAL_CPPFLAGS += -fexceptions -frtti -std=c++17
 LOCAL_C_INCLUDES += $(LOCAL_PATH)/../third_party/AML
 LOCAL_LDLIBS += -llog -ldl
 
