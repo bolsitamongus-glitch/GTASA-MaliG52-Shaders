@@ -11,8 +11,6 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    env:
-      ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
     steps:
       - name: Checkout
         uses: actions/checkout@v4
