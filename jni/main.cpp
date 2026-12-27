@@ -63,6 +63,12 @@ std::string Relative(const char* input){
 bool IsFile(const std::string& p){struct stat s{};return stat(p.c_str(),&s)==0&&S_ISREG(s.st_mode);}
 std::string Replacement(const char* p){
  std::string r=Relative(p);if(r.empty()||root.empty())return {};
+ // These generated files are not validated against the Android game's native formats.
+ // Keep the game's original timecycle and visual-effects data to avoid grayscale/dark output.
+ if(r=="data/timecyc.dat"||r=="data/visualfx.dat"){
+  Log("[SAFE_SKIP] keeping original game file: %s",r.c_str());
+  return {};
+ }
  std::string c=root+"/"+r;return IsFile(c)?c:std::string();
 }
 std::string ReplacementAt(int fd,const char* p){
