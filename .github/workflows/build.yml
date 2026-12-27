@@ -1,0 +1,32 @@
+name: Build MiModGrafico
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+      - name: Install Android NDK
+        run: |
+          sdkmanager "ndk;27.2.12479018"
+          echo "$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_PATH"
+      - name: Build ARMv7 library
+        run: |
+          ndk-build NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=jni/Android.mk NDK_APPLICATION_MK=jni/Application.mk NDK_LIBS_OUT=libs V=1
+      - name: Verify output
+        run: |
+          test -s libs/armeabi-v7a/libMiModGrafico.so
+          file libs/armeabi-v7a/libMiModGrafico.so
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MiModGrafico-ARMv7
+          path: libs/armeabi-v7a/libMiModGrafico.so
+          if-no-files-found: error
+          retention-days: 30
