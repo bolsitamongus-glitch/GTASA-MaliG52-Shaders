@@ -11,11 +11,12 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      # Do not request the deprecated "tools" SDK package.
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
         with:
@@ -24,10 +25,11 @@ jobs:
       - name: Install Android NDK
         run: |
           sdkmanager --install "ndk;27.2.12479018"
+          test -x "$ANDROID_HOME/ndk/27.2.12479018/ndk-build"
 
       - name: Build ARMv7 library
         run: |
-          ndk-build \
+          "$ANDROID_HOME/ndk/27.2.12479018/ndk-build" \
             NDK_PROJECT_PATH=. \
             APP_BUILD_SCRIPT=jni/Android.mk \
             NDK_APPLICATION_MK=jni/Application.mk \
