@@ -2,7 +2,7 @@ name: Build MiModGrafico
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, feature/runtime-shader-overrides ]
   workflow_dispatch:
 
 permissions:
@@ -38,6 +38,20 @@ jobs:
         run: |
           test -s libs/armeabi-v7a/libMiModGrafico.so
           file libs/armeabi-v7a/libMiModGrafico.so
+
+      - name: Package shader files
+        run: |
+          test -s files/MiModGrafico/shaders/fragment/grading.glsl
+          test -s files/MiModGrafico/shaders/fragment/contrast.glsl
+          zip -r MiModGrafico-files.zip files/MiModGrafico
+
+      - name: Upload shader ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: MiModGrafico-files
+          path: MiModGrafico-files.zip
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

@@ -121,6 +121,63 @@ bool InstallHooks(){
  bool c=aml->HookPLT(gameHandle,oa,reinterpret_cast<void**>(&realOpenAt));
  Log("[HOOK_PLT] libGTASA fopen=%d open=%d openat=%d",a,b,c);return a&&b&&c;
 }
+
+constexpr size_t kShaderCapacity = 32 * 1024;
+char gradingShaderOwn[kShaderCapacity + 1]{};
+char contrastShaderOwn[kShaderCapacity + 1]{};
+
+bool LoadShaderOverride(const char* symbolName, const char* relativePath,
+                        char* storage, size_t capacity) {
+    uintptr_t symbol = aml->GetSym(gameHandle, symbolName);
+    if (!symbol) {
+        Log("[SHADER_SKIP] symbol unavailable: %s", symbolName);
+        return false;
+    }
+
+    const std::string fullPath = root + "/" + relativePath;
+    FILE* file = fopen(fullPath.c_str(), "rb");
+    if (!file) {
+        Log("[SHADER_SKIP] file not found: %s", fullPath.c_str());
+        return false;
+    }
+
+    const size_t bytes = fread(storage, 1, capacity, file);
+    const bool oversized = !feof(file);
+    fclose(file);
+    if (oversized || bytes == 0) {
+        storage[0] = 0;
+        Log("[SHADER_SKIP] invalid shader size: %s (%zu bytes)", relativePath, bytes);
+        return false;
+    }
+    storage[bytes] = 0;
+
+    if (!strstr(storage, "void main") || !strstr(storage, "Diffuse")) {
+        storage[0] = 0;
+        Log("[SHADER_SKIP] shader failed basic source validation: %s", relativePath);
+        return false;
+    }
+
+    const char** shaderSlot = reinterpret_cast<const char**>(symbol);
+    if (!shaderSlot || !*shaderSlot) {
+        Log("[SHADER_SKIP] original shader slot is null: %s", symbolName);
+        storage[0] = 0;
+        return false;
+    }
+
+    *shaderSlot = storage;
+    Log("[SHADER_OVERRIDE] %s <= %s (%zu bytes)", symbolName, relativePath, bytes);
+    return true;
+}
+
+void InstallShaderOverrides() {
+    // These are exported shader-source pointer variables used by GTA SA's
+    // built-in post-processing path. No guessed code offsets or binary patches.
+    LoadShaderOverride("gradingPShader", "shaders/fragment/grading.glsl",
+                       gradingShaderOwn, kShaderCapacity);
+    LoadShaderOverride("contrastPShader", "shaders/fragment/contrast.glsl",
+                       contrastShaderOwn, kShaderCapacity);
+}
+
 bool Initialize(){
  const char* p=aml->GetAndroidDataPath();if(!p||!*p)return false;
  root=std::string(p)+"/MiModGrafico";if(!Mkdirs(root))return false;
@@ -129,6 +186,7 @@ bool Initialize(){
  if(logFd<0)return false;Log("MiModGrafico file redirector starting; root=%s",root.c_str());
  uintptr_t base=aml->GetLib("libGTASA.so");if(!base){Log("[ERROR] libGTASA.so not loaded");return false;}
  gameHandle=aml->GetLibHandle(base);if(!gameHandle){Log("[ERROR] libGTASA handle unavailable");return false;}
+ InstallShaderOverrides();
  Log("[SCAN] begin");Scan(root);Log("[SCAN] complete");
  if(!InstallHooks()){Log("[ERROR] PLT hook installation failed");return false;}
  Log("[READY] redirector active");return true;
