@@ -1,0 +1,50 @@
+name: Build AML shader reader
+
+on:
+  push:
+    branches:
+      - feature/runtime-shader-overrides
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK and NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install NDK
+        run: sdkmanager "ndk;27.2.12479018"
+
+      - name: Build armeabi-v7a library
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
+          "$ANDROID_NDK_HOME/ndk-build" NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=native/Android.mk NDK_APPLICATION_MK=native/Application.mk NDK_OUT=build/obj NDK_LIBS_OUT=build/libs
+
+      - name: Package native library and shaders
+        run: |
+          mkdir -p dist/files dist/libs/armeabi-v7a
+          cp -R GTASA/files/shaders dist/files/
+          cp build/libs/armeabi-v7a/libgtasa_shader_reader.so dist/libs/armeabi-v7a/
+          cp native/README.md dist/
+          cd dist
+          zip -r ../GTASA-AML-ShaderReader.zip .
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GTASA-AML-ShaderReader
+          path: GTASA-AML-ShaderReader.zip
+          if-no-files-found: error
