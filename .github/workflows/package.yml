@@ -1,0 +1,27 @@
+name: Package color shader overrides
+
+on:
+  push:
+    branches:
+      - feature/runtime-shader-overrides
+  workflow_dispatch:
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Create installable asset ZIP
+        run: |
+          mkdir -p dist
+          cd GTASA
+          zip -r ../dist/GTASA-Classic-Color-Refresh.zip files
+          cd ..
+          cp README.md dist/README.md
+      - name: Upload ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: GTASA-Classic-Color-Refresh
+          path: dist/
+          if-no-files-found: error
