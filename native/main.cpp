@@ -14,11 +14,12 @@
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
-MYMOD(net.bolsitamongus.gtasa.shaderreader, GTASA Shader Reader, 1.0.0, Community)
+MYMOD(net.bolsitamongus.gtasa.shaderreader, GTASA Shader Reader, 1.1.0, Community)
 
 namespace {
 std::unordered_map<std::string, std::string> g_shaderSources;
 size_t g_totalBytes = 0;
+size_t g_overriddenShaders = 0;
 constexpr size_t kMaxShaderBytes = 1024 * 1024;
 constexpr size_t kMaxTotalBytes = 8 * 1024 * 1024;
 
@@ -75,10 +76,55 @@ void ReadShaderDirectory(const std::string& root, const char* folder) {
     }
     closedir(directory);
 }
+
+// GTA SA 2.00 exposes these built-in shader source pointers. Replacing the
+// pointed-to source avoids code patches and keeps the original library intact.
+bool OverrideGameShader(void* gameHandle, const char* gameSymbol,
+                        const char* shaderKey) {
+    const auto source = g_shaderSources.find(shaderKey);
+    if (source == g_shaderSources.end()) {
+        LOGW("No custom source for %s (%s)", gameSymbol, shaderKey);
+        return false;
+    }
+
+    const uintptr_t symbolAddress = aml->GetSym(gameHandle, gameSymbol);
+    if (!symbolAddress) {
+        LOGW("Game shader symbol not exported: %s", gameSymbol);
+        return false;
+    }
+
+    const char** gameShaderSource =
+        reinterpret_cast<const char**>(symbolAddress);
+    *gameShaderSource = source->second.c_str();
+    ++g_overriddenShaders;
+    LOGI("Connected %s -> %s", shaderKey, gameSymbol);
+    return true;
+}
+
+void ConnectBuiltInShaders() {
+    void* gameHandle = aml->GetLibHandle("libGTASA.so");
+    if (!gameHandle) {
+        LOGE("libGTASA.so handle unavailable; shader files were only cached.");
+        return;
+    }
+
+    // These are the four shader slots supplied by the current asset pack.
+    OverrideGameShader(gameHandle, "gradingPShader",
+                       "fragment/grading.glsl");
+    OverrideGameShader(gameHandle, "shadowResolvePShader",
+                       "fragment/shadowResolve.glsl");
+    OverrideGameShader(gameHandle, "contrastVShader",
+                       "vertex/contrast.glsl");
+    OverrideGameShader(gameHandle, "contrastPShader",
+                       "fragment/contrast.glsl");
+
+    LOGI("Shader source connection complete: %zu/%zu slots connected.",
+         g_overriddenShaders, static_cast<size_t>(4));
+}
 }
 
 ON_MOD_LOAD() {
-    LOGI("Starting independent shader reader; no profiles and no game-binary patching.");
+    LOGI("Starting AML shader loader; no profiles and no libGTASA.so patching.");
     if (!aml) {
         LOGE("AML interface is unavailable.");
         return;
@@ -88,14 +134,17 @@ ON_MOD_LOAD() {
         LOGE("AML did not provide Android data path.");
         return;
     }
+
     const std::string shaderRoot = std::string(androidDataPath) + "/shaders";
     ReadShaderDirectory(shaderRoot, "vertex");
     ReadShaderDirectory(shaderRoot, "fragment");
     LOGI("Read complete: %zu files, %zu bytes cached.",
          g_shaderSources.size(), g_totalBytes);
+
+    ConnectBuiltInShaders();
 }
 
-// Read-only accessors for future integration with a verified shader-loading path.
+// Read-only accessors retained for diagnostics and future extensions.
 extern "C" __attribute__((visibility("default")))
 const char* GTASA_GetShaderSource(const char* relativePath) {
     if (!relativePath) return nullptr;
@@ -106,4 +155,9 @@ const char* GTASA_GetShaderSource(const char* relativePath) {
 extern "C" __attribute__((visibility("default")))
 unsigned int GTASA_GetLoadedShaderCount() {
     return static_cast<unsigned int>(g_shaderSources.size());
+}
+
+extern "C" __attribute__((visibility("default")))
+unsigned int GTASA_GetConnectedShaderCount() {
+    return static_cast<unsigned int>(g_overriddenShaders);
 }
