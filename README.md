@@ -1,18 +1,18 @@
-# GTASA Classic 2.00 — Color Refresh
+# GTASA Classic 2.00 — Color and Shadow Refresh
 
-A lightweight shader override pack for GTA San Andreas Classic Android. It is designed for the SAShaderLoader interface and targets a natural, colorful image rather than a monochrome or heavily processed look.
+Lightweight shader overrides for GTA San Andreas Classic Android, designed around the public SAShaderLoader interface and low-cost GLSL ES operations.
 
-## Important compatibility notes
+## Compatibility and requirements
 
-- Target game: GTA San Andreas Classic Android 2.00.
-- GPU target: Mali-G52 class hardware; the shaders use GLSL ES 1.00-compatible operations and `mediump` fragment precision.
-- Dependency: a compatible build of **SAShaderLoader** must already be installed. This repository does not bundle that loader or its native library.
-- This is an asset pack, not an APK or a standalone AML plugin.
-- No custom `timecyc.dat` is included yet. A valid 2.00 baseline is required before safely authoring one; do not replace the game's timecycle with a guessed file.
+- Target: GTA San Andreas Classic Android 2.00.
+- Hardware target: Mali-G52 class mobile GPUs.
+- Requires a compatible **SAShaderLoader** installation. The loader and its native library are not included.
+- This is an asset ZIP, not an APK or standalone AML plugin.
+- The pack does not include or replace `timecyc.dat`.
 
 ## Install
 
-Copy the contents of `GTASA/files/` into the game's AML data directory so the resulting structure is:
+Copy the `files/` directory from this archive into the game's AML data directory, preserving this structure:
 
 ```
 <AML game data directory>/
@@ -20,28 +20,29 @@ Copy the contents of `GTASA/files/` into the game's AML data directory so the re
     └── shaders/
         ├── fragment/
         │   ├── contrast.glsl
-        │   └── grading.glsl
+        │   ├── grading.glsl
+        │   └── shadowResolve.glsl
         └── vertex/
             └── contrast.glsl
 ```
 
-Keep a backup of any existing shader files before replacing them. If the game fails to start or renders incorrectly, remove the three overrides to restore the loader's defaults.
+Back up existing shader files before replacing them. To revert, remove only the overrides from this pack so SAShaderLoader falls back to its built-in shaders.
 
-## What the shaders do
+## Included shader adjustments
 
-- Contrast pass: small saturation lift while preserving luminance and alpha; no grayscale conversion.
-- Grading pass: keeps the game's per-channel grading uniforms intact.
-- Vertex pass: minimal screen-space pass-through matching the loader's expected varying.
+- `contrast.glsl`: restrained saturation lift; preserves source alpha.
+- `grading.glsl`: retains the game's per-channel grading uniforms.
+- `shadowResolve.glsl`: preserves the game's shadow mask and RedGrade alpha control, applies a mild curve and reduces resolved shadow opacity by 14%. It does not create new real-time shadows or change shadow-map resolution.
+- `vertex/contrast.glsl`: lightweight screen-space pass-through.
 
-The contrast shader intentionally uses a restrained adjustment to avoid clipping highlights and crushing shadows. It does not add bloom, blur, screen-space reflections, or expensive multi-sample effects.
+The shadow adjustment uses one texture sample and no additional render pass. It is intended to make existing shadows less harsh, not to add PC-style soft shadow mapping.
 
 ## Validation status
 
-The files are authored for the documented SAShaderLoader shader interface. They have **not** yet been compiled by an Android NDK build or verified in-game on a Mali-G52 device. A successful ZIP workflow only packages the files; it does not prove runtime compatibility.
+The shader interfaces and paths are based on the public SAShaderLoader source. The pack has not been compiled against the user's exact loader build or tested in-game on a Mali-G52 device. A successful packaging workflow verifies only that the ZIP was created, not runtime compatibility.
 
 ## Upstream interface reference
 
-The uniform names and shader-loader file locations follow the public SAShaderLoader interface by AndroidModLoader:
 https://github.com/AndroidModLoader/SAShaderL
 
-SAShaderLoader is a separate project and is not included here.
+SAShaderLoader is a separate project and is not bundled here.
